@@ -33,3 +33,12 @@ test('concurrent scoped requests retain their own paired embedding credentials',
  assert.deepEqual(make('scope-b-model', 'scope-b-key'), {mode:'balanced', embedding:{model:'scope-b-model', key:'scope-b-key'}});
  assert.throws(() => parseRequestConfiguration(new Headers({authorization:'Bearer private-service-token', 'x-flashyun-search-mode':'balanced', 'x-flashyun-embedding-model':'scope-a-model'}), 'private-service-token'));
 });
+
+test('optional image scope remains request-local without changing ordinary search', () => {
+  const headers = new Headers({ authorization: 'Bearer private-service-token', 'x-flashyun-search-mode': 'ordinary' });
+  assert.equal(parseRequestConfiguration(headers, 'private-service-token').scope, undefined);
+  headers.set('x-flashyun-search-scope', 'scope-a');
+  assert.equal(parseRequestConfiguration(headers, 'private-service-token').scope, 'scope-a');
+  headers.set('x-flashyun-search-scope', 'x'.repeat(257));
+  assert.throws(() => parseRequestConfiguration(headers, 'private-service-token'));
+});

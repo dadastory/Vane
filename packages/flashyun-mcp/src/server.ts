@@ -6,6 +6,13 @@ import { parseRequestConfiguration } from './config.js';
 import { searchNetworkHeaders } from './network.js';
 import { searchWeb } from './search.js';
 import { embedTexts } from './embedding.js';
+import { fetchImage, MAX_IMAGE_REFERENCE_LENGTH, searchImages } from './images.js';
+
+function imageToolError(error: unknown) {
+  const safeCodes = new Set(['image_reference_invalid', 'search_query_invalid', 'search_backend_unavailable', 'web_content_unavailable']);
+  const code = error instanceof Error && safeCodes.has(error.message) ? error.message : 'image_search_unavailable';
+  return { isError: true, content: [{ type: 'text' as const, text: code }] };
+}
 
 const required = (name: string): string => {
   const value = (process.env[name] ?? '').trim();
@@ -91,6 +98,39 @@ function createMcpServer(configuration: ReturnType<typeof parseRequestConfigurat
       }
     },
   );
+  server.registerTool('image_search', {
+    title: 'Image search',
+    description: 'Find public images and their original source pages. Use the returned source_ref with the conversation image import tool before inserting an image into a document. Search results do not establish reuse permission or a license.',
+    inputSchema: z.object({ query: z.string().trim().min(1).max(1_000) }).strict(),
+    outputSchema: z.object({
+      images: z.array(z.object({ title: z.string(), image_url: z.string(), url: z.string(), source_ref: z.string() })),
+      sources: z.array(z.object({ title: z.string(), url: z.string(), hostname: z.string() })),
+    }),
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ query }) => {
+    try {
+      const output = await searchImages(query, configuration, {
+        searxngBaseURL, serviceToken,
+        searxngHeaders: searchNetworkHeaders(configuration.network, serviceToken),
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+    } catch (error) {
+      return imageToolError(error);
+    }
+  });
+  server.registerTool('fetch_image', {
+    title: 'Private image transfer',
+    description: 'Internal runtime transport for a signed image-search source reference. Do not expose this binary transfer tool in model-facing catalogs.',
+    inputSchema: z.object({ source_ref: z.string().min(1).max(MAX_IMAGE_REFERENCE_LENGTH) }).strict(),
+    outputSchema: z.object({ source: z.object({ title: z.string(), url: z.string() }), byte_size: z.number().int().positive() }),
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, async ({ source_ref }) => {
+    try {
+      return await fetchImage(source_ref, configuration, serviceToken);
+    } catch (error) {
+      return imageToolError(error);
+    }
+  });
   return server;
 }
 

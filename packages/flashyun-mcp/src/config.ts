@@ -9,6 +9,7 @@ export type RequestConfiguration = {
   mode: RetrievalMode | 'ordinary';
   embedding?: { model: string; key: string };
   network?: SearchNetwork;
+  scope?: string;
 };
 
 const boundedHeader = (headers: Headers, name: string, maximum = 8_192): string => {
@@ -44,10 +45,14 @@ export function parseRequestConfiguration(
   const network = headers.has('x-flashyun-search-network')
     ? parseSearchNetwork(boundedHeader(headers, 'x-flashyun-search-network'))
     : undefined;
-  if (!hasModel) return { mode: 'ordinary', ...(network ? { network } : {}) };
+  const scope = headers.has('x-flashyun-search-scope')
+    ? boundedHeader(headers, 'x-flashyun-search-scope', 256)
+    : undefined;
+  if (!hasModel) return { mode: 'ordinary', ...(network ? { network } : {}), ...(scope ? { scope } : {}) };
   return {
     mode: mode === 'ordinary' ? mode : retrievalModeSchema.parse(mode),
     ...(network ? { network } : {}),
+    ...(scope ? { scope } : {}),
     embedding: {
       model: boundedHeader(headers, 'x-flashyun-embedding-model', 256),
       key: boundedHeader(headers, 'x-flashyun-embedding-key', 512),

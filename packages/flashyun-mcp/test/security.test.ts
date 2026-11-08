@@ -12,6 +12,8 @@ test('outbound policy rejects local and metadata destinations', () => {
 test('outbound policy accepts only public http and https URLs', () => {
   assert.throws(() => assertPublicURL(new URL('file:///etc/passwd')));
   assert.throws(() => assertPublicURL(new URL('http://localhost/private')));
+  assert.throws(() => assertPublicURL(new URL('https://user:password@example.com/image.png')));
+  assert.throws(() => assertPublicURL(new URL('https://example.com/image.png#fragment')));
   assert.doesNotThrow(() => assertPublicURL(new URL('https://example.com/page')));
 });
 

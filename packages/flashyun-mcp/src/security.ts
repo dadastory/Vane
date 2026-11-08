@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns/promises';
+import { addAbortListener } from 'node:events';
 import ipaddr from 'ipaddr.js';
 import { Agent, Pool, ProxyAgent, type Dispatcher, request } from 'undici';
 import type { SearchNetwork } from './network.js';
@@ -12,7 +13,7 @@ export function assertPublicAddress(address: string): void {
 }
 
 export function assertPublicURL(url: URL): void {
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password || url.hash) {
     throw new Error('web_content_unavailable');
   }
   const hostname = url.hostname.toLowerCase();
@@ -22,9 +23,12 @@ export function assertPublicURL(url: URL): void {
   if (ipaddr.isValid(hostname)) assertPublicAddress(hostname);
 }
 
-async function publicAddresses(
+type PublicAddress = { address: string; family: 4 | 6 };
+export type PublicAddressCache = Map<string, Promise<PublicAddress[]>>;
+
+async function lookupPublicAddresses(
   hostname: string,
-): Promise<Array<{ address: string; family: 4 | 6 }>> {
+): Promise<PublicAddress[]> {
   const answers = await lookup(hostname, { all: true, verbatim: true });
   const result = answers.map(({ address, family }) => {
     assertPublicAddress(address);
@@ -34,15 +38,43 @@ async function publicAddresses(
   return result;
 }
 
-export async function validatePublicURL(input: string): Promise<string> {
+async function publicAddresses(
+  hostname: string,
+  signal?: AbortSignal,
+  cache?: PublicAddressCache,
+): Promise<PublicAddress[]> {
+  signal?.throwIfAborted();
+  let pending = cache?.get(hostname);
+  if (!pending) {
+    pending = lookupPublicAddresses(hostname);
+    cache?.set(hostname, pending);
+  }
+  if (!signal) return pending;
+  let listener: ReturnType<typeof addAbortListener> | undefined;
+  try {
+    // OS lookup has no native cancellation. Race its existing promise without
+    // replacing DNS or leaving late lookup rejections unobserved.
+    return await Promise.race([pending, new Promise<PublicAddress[]>((_resolve, reject) => {
+      listener = addAbortListener(signal, () => reject(signal.reason));
+    })]);
+  } finally {
+    listener?.[Symbol.dispose]();
+  }
+}
+
+export async function validatePublicURL(
+  input: string,
+  signal?: AbortSignal,
+  cache?: PublicAddressCache,
+): Promise<string> {
   const url = new URL(input);
   assertPublicURL(url);
-  await publicAddresses(url.hostname);
+  await publicAddresses(url.hostname, signal, cache);
   return url.toString();
 }
 
-export async function pinnedAgent(url: URL, network?: SearchNetwork): Promise<Dispatcher> {
-  const answers = await publicAddresses(url.hostname);
+export async function pinnedAgent(url: URL, network?: SearchNetwork, signal?: AbortSignal): Promise<Dispatcher> {
+  const answers = await publicAddresses(url.hostname, signal);
   if (network?.enabled) {
     const answer = answers[0];
     if (!answer) throw Error('web_content_unavailable');
@@ -93,21 +125,24 @@ export async function pinnedAgent(url: URL, network?: SearchNetwork): Promise<Di
 
 export type PublicPage = { url: string; contentType: string; body: string };
 
-export async function fetchPublicPage(
+type PublicBytes = { url: string; contentType: string; body: Buffer };
+
+async function fetchPublicBytes(
   input: string,
+  policy: { accept: string; contentTypes: readonly string[]; maximumBytes: number },
   signal?: AbortSignal,
   network?: SearchNetwork,
-): Promise<PublicPage> {
+): Promise<PublicBytes> {
   let current = new URL(input);
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
     assertPublicURL(current);
-    const dispatcher = await pinnedAgent(current, network);
+    const dispatcher = await pinnedAgent(current, network, signal);
     try {
       const response = await request(current, {
         dispatcher,
         ...(signal ? { signal } : {}),
         headers: {
-          accept: 'text/html,application/xhtml+xml,text/plain;q=0.8',
+          accept: policy.accept,
           'user-agent': 'FlashYun-Vane/1.0',
         },
         headersTimeout: 10_000,
@@ -115,13 +150,13 @@ export async function fetchPublicPage(
       });
       if (response.statusCode >= 300 && response.statusCode < 400) {
         const location = response.headers.location;
-        await response.body.dump();
+        await response.body.dump({ limit: 1, ...(signal ? { signal } : {}) });
         if (!location || redirects === MAX_REDIRECTS) throw new Error('web_content_unavailable');
         current = new URL(Array.isArray(location) ? (location[0] ?? '') : location, current);
         continue;
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        await response.body.dump();
+        await response.body.dump({ limit: 1, ...(signal ? { signal } : {}) });
         throw new Error('web_content_unavailable');
       }
       const contentType =
@@ -129,8 +164,9 @@ export async function fetchPublicPage(
           .split(';', 1)[0]
           ?.trim()
           .toLowerCase() ?? '';
-      if (!['text/html', 'application/xhtml+xml', 'text/plain'].includes(contentType)) {
-        await response.body.dump();
+      const contentLength = Number(response.headers['content-length']);
+      if (!policy.contentTypes.includes(contentType) || contentLength > policy.maximumBytes) {
+        await response.body.dump({ limit: 1, ...(signal ? { signal } : {}) });
         throw new Error('web_content_unavailable');
       }
       const chunks: Buffer[] = [];
@@ -138,13 +174,45 @@ export async function fetchPublicPage(
       for await (const chunk of response.body) {
         const buffer = Buffer.from(chunk);
         size += buffer.length;
-        if (size > MAX_PAGE_BYTES) throw new Error('web_content_unavailable');
+        if (size > policy.maximumBytes) {
+          throw new Error('web_content_unavailable');
+        }
         chunks.push(buffer);
       }
-      return { url: current.toString(), contentType, body: Buffer.concat(chunks).toString('utf8') };
+      return { url: current.toString(), contentType, body: Buffer.concat(chunks) };
     } finally {
       await dispatcher.close();
     }
   }
   throw new Error('web_content_unavailable');
+}
+
+export async function fetchPublicPage(
+  input: string,
+  signal?: AbortSignal,
+  network?: SearchNetwork,
+): Promise<PublicPage> {
+  const result = await fetchPublicBytes(input, {
+    accept: 'text/html,application/xhtml+xml,text/plain;q=0.8',
+    contentTypes: ['text/html', 'application/xhtml+xml', 'text/plain'],
+    maximumBytes: MAX_PAGE_BYTES,
+  }, signal, network);
+  return { ...result, body: result.body.toString('utf8') };
+}
+
+export const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+export const IMAGE_CONTENT_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const;
+
+export async function fetchPublicImage(
+  input: string,
+  signal?: AbortSignal,
+  network?: SearchNetwork,
+): Promise<PublicBytes> {
+  const image = await fetchPublicBytes(input, {
+    accept: IMAGE_CONTENT_TYPES.join(','),
+    contentTypes: IMAGE_CONTENT_TYPES,
+    maximumBytes: MAX_IMAGE_BYTES,
+  }, signal, network);
+  if (!image.body.length) throw new Error('web_content_unavailable');
+  return image;
 }
